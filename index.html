@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Cena com Camadas — PNGs de tela cheia</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0e0e18;
+      font-family: system-ui, sans-serif;
+      overflow: hidden;
+      -webkit-tap-highlight-color: transparent; /* tira o flash azul ao tocar (mobile) */
+    }
+
+    #viewport {
+      position: relative;
+      overflow: hidden;
+      border-radius: 12px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
+      touch-action: none;   /* 👈 impede scroll/zoom nativo no container */
+    }
+
+    #scene {
+      position: relative;
+      transform-origin: 0 0;
+      background-size: cover;
+      background-position: center;
+      touch-action: none;   /* 👈 idem, garantia extra */
+    }
+
+    .element {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      pointer-events: none;
+    }
+
+    .element img {
+      display: block;
+      width: 100%;
+      height: auto;
+      pointer-events: none;
+    }
+
+    .element.dragging {
+      opacity: 0.9;
+      filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.5));
+    }
+
+    .element.draggable { cursor: grab; }
+  </style>
+</head>
+<body>
+
+  <div id="viewport">
+    <div id="scene"></div>
+  </div>
+
+  <script>
+    // ================================================================
+    //  CONFIGURAÇÃO
+    // ================================================================
+    const CONFIG = {
+      sceneWidth: 3059,
+      sceneHeight: 2312,
+      background: 'img/fundo.jpg',
+
+      elements: [
+        { id: 'camada1', z: 5, draggable: true,  src: 'img/camada1.png' },
+        { id: 'camada2', z: 4, draggable: false, src: 'img/camada2.png' },
+        { id: 'camada3', z: 3, draggable: true,  src: 'img/camada3.png',
+          srcDrag: 'img/camada3-arrastando.png' },
+        { id: 'camada4', z: 2, draggable: false, src: 'img/camada4.png',
+          link: 'https://canva.link/jofm1rtuurilz94',
+          linkTarget: '_blank' },
+        { id: 'camada5', z: 1, draggable: false, src: 'img/camada5.png' }
+      ]
+    };
+
+    const ALPHA_THRESHOLD = 10;
+    const STORAGE_KEY = 'scene-positions-v1';
+    const DRAG_THRESHOLD = 10; // px — acima disso consideramos arrasto (não toque)
+
+    if (new URLSearchParams(location.search).has('reset')) {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+
+    const viewport = document.getElementById('viewport');
+    const scene = document.getElementById('scene');
+    scene.style.width = CONFIG.sceneWidth + 'px';
+    scene.style.height = CONFIG.sceneHeight + 'px';
+    if (CONFIG.background) {
+      scene.style.backgroundImage = `url("${CONFIG.background}")`;
+    }
+
+    function updateScale() {
+      const vw = window.innerWidth - 40;
+      const vh = window.innerHeight - 40;
+      const scale = Math.min(vw / CONFIG.sceneWidth, vh / CONFIG.sceneHeight);
+      viewport.style.width  = (CONFIG.sceneWidth  * scale) + 'px';
+      viewport.style.height = (CONFIG.sceneHeight * scale) + 'px';
+      scene.style.transform = `scale(${scale})`;
+    }
+    updateScale();
+    window.addEventListener('resize', updateScale);
+    window.addEventListener('orientationchange', updateScale);
+
+    // ============================================================
+    //  MONTAGEM
+    // ============================================================
+    CONFIG.elements.forEach(el => {
+      const div = document.createElement('div');
+      div.id = el.id;
+      div.className = 'element' + (el.draggable ? ' draggable' : '');
+      div.style.zIndex = el.z;
+
+      const img = document.createElement('img');
+      img.src = el.src;
+      img.alt = el.id;
+      img.draggable = false;
+      div.appendChild(img);
+
+      scene.appendChild(div);
+      el.div = div;
+      el.img = img;
+    });
+
+    const layersTopDown = CONFIG.elements.slice().sort((a, b) => b.z - a.z);
+
+    // ============================================================
+    //  POSIÇÕES (localStorage)
+    // ============================================================
+    function getPos(el) {
+      const sceneRect = scene.getBoundingClientRect();
+      const scale = sceneRect.width / CONFIG.sceneWidth;
+      const rect = el.div.getBoundingClientRect();
+      return {
+        left: Math.round((rect.left - sceneRect.left) / scale),
+        top:  Math.round((rect.top  - sceneRect.top)  / scale)
+      };
+    }
+
+    function loadPositions() {
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch (e) {}
+      CONFIG.elements.forEach(el => {
+        if (!el.draggable) return;
+        const p = saved[el.id];
+        if (p && typeof p.left === 'number' && typeof p.top === 'number') {
+          el.div.style.left = p.left + 'px';
+          el.div.style.top  = p.top  + 'px';
+        }
+      });
+    }
+
+    function savePosition(el) {
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch (e) { saved = {}; }
+      saved[el.id] = getPos(el);
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(saved)); } catch (e) {}
+    }
+
+    // ============================================================
+    //  ALFA
+    // ============================================================
+    let ready = false;
+
+    async function preloadAllAlpha() {
+      await Promise.all(CONFIG.elements.map(async el => {
+        await new Promise((resolve, reject) => {
+          if (el.img.complete) return resolve();
+          el.img.onload = resolve;
+          el.img.onerror = reject;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = el.img.naturalWidth;
+        canvas.height = el.img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(el.img, 0, 0);
+        el._alpha = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        el._natW = canvas.width;
+        el._natH = canvas.height;
+      }));
+      ready = true;
+    }
+
+    function alphaAt(el, clientX, clientY) {
+      const r = el.img.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return 0;
+      const relX = (clientX - r.left) / r.width;
+      const relY = (clientY - r.top) / r.height;
+      if (relX < 0 || relX >= 1 || relY < 0 || relY >= 1) return 0;
+      const px = Math.floor(relX * el._natW);
+      const py = Math.floor(relY * el._natH);
+      return el._alpha.data[(py * el._natW + px) * 4 + 3];
+    }
+
+    function topLayerAt(clientX, clientY) {
+      for (const el of layersTopDown) {
+        if (alphaAt(el, clientX, clientY) > ALPHA_THRESHOLD) return el;
+      }
+      return null;
+    }
+
+    // ============================================================
+    //  ARRASTAR — Pointer Events (funciona em mouse E toque)
+    // ============================================================
+    let active = null;
+    let offsetX = 0, offsetY = 0;
+    let dragStartX = 0, dragStartY = 0;
+    let dragMoved = false;
+    let justDragged = false;
+    let activePointerId = null;
+
+    scene.addEventListener('pointerdown', e => {
+      if (!ready) return;
+      if (!e.isPrimary) return;           // ignora dedos extras (multitouch)
+
+      const target = topLayerAt(e.clientX, e.clientY);
+      if (!target || !target.draggable) return;
+
+      active = target;
+      activePointerId = e.pointerId;
+      active.div.classList.add('dragging');
+      if (active.srcDrag) active.img.src = active.srcDrag;
+
+      const sceneRect = scene.getBoundingClientRect();
+      const scale = sceneRect.width / CONFIG.sceneWidth;
+      const divRect = active.div.getBoundingClientRect();
+      offsetX = (e.clientX - divRect.left) / scale;
+      offsetY = (e.clientY - divRect.top)  / scale;
+
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      dragMoved = false;
+
+      try { scene.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+
+    scene.addEventListener('pointermove', e => {
+      if (!active || e.pointerId !== activePointerId) return;
+      if (Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY) > DRAG_THRESHOLD) {
+        dragMoved = true;
+      }
+      const sceneRect = scene.getBoundingClientRect();
+      const scale = sceneRect.width / CONFIG.sceneWidth;
+      const localX = (e.clientX - sceneRect.left) / scale;
+      const localY = (e.clientY - sceneRect.top)  / scale;
+      active.div.style.left = (localX - offsetX) + 'px';
+      active.div.style.top  = (localY - offsetY) + 'px';
+    });
+
+    function endDrag() {
+      if (!active) return;
+      active.div.classList.remove('dragging');
+      if (active.srcDrag) active.img.src = active.src;
+      savePosition(active);
+      if (dragMoved) {
+        justDragged = true;
+        requestAnimationFrame(() => { justDragged = false; });
+      }
+      try { scene.releasePointerCapture(activePointerId); } catch (err) {}
+      active = null;
+      activePointerId = null;
+    }
+
+    scene.addEventListener('pointerup', e => {
+      if (e.pointerId !== activePointerId) return;
+      endDrag();
+    });
+
+    scene.addEventListener('pointercancel', e => {
+      if (e.pointerId !== activePointerId) return;
+      endDrag();
+    });
+
+    // ============================================================
+    //  LINK ESCONDIDO
+    // ============================================================
+    scene.addEventListener('click', e => {
+      if (!ready) return;
+      if (justDragged) return;
+      const target = topLayerAt(e.clientX, e.clientY);
+      if (!target || target.draggable || !target.link) return;
+      window.open(target.link, target.linkTarget || '_self');
+    });
+
+    // ============================================================
+    //  INICIALIZAÇÃO
+    // ============================================================
+    loadPositions();
+    preloadAllAlpha().catch(err => console.error('Erro ao carregar imagens:', err));
+  </script>
+
+</body>
+</html>
